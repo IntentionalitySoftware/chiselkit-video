@@ -1,0 +1,36 @@
+{
+  "name": "@chiselkit/video",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": ["dist"],
+  "engines": { "node": ">=24.12" },
+  "scripts": {
+    "build": "tsc -p tsconfig.kit.json",
+    "prepack": "npm run build",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "npm run build && node --test test/*.test.ts",
+    "test:standalone": "npm run build && node --test test/standalone.test.ts",
+    "prove": "node scripts/node-proof.ts",
+    "prove:workerd": "node scripts/workerd-proof.ts",
+    "playback": "node scripts/playback.ts",
+    "compare:original": "node scripts/compare-original.ts",
+    "prove:standalone": "npm run build && node scripts/standalone-proof.ts"
+  },
+  "dependencies": {
+    "zod": "3.25.76"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261209.1",
+    "@types/node": "24.10.1",
+    "esbuild": "0.27.4",
+    "miniflare": "4.20260515.0",
+    "typescript": "5.9.3"
+  }
+}

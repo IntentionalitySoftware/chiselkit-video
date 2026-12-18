@@ -1,0 +1,6 @@
+{
+  "package": "@chiselkit/brain",
+  "repository": "https://github.com/IntentionalitySoftware/chiselkit-brain.git",
+  "revision": "baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae",
+  "checkout": "../.pins/chiselkit-brain-baf87dc"
+}

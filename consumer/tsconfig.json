@@ -1,0 +1,12 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "skipLibCheck": false,
+    "noEmitOnError": true,
+    "types": [],
+    "lib": ["ES2023"],
+    "target": "ES2023",
+    "module": "NodeNext"
+  },
+  "include": ["standalone.mts"]
+}
