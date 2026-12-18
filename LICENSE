@@ -19,8 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
-This license covers ChiselKit Video's own code and documentation only. Files in
-native/notices/ are third-party notices for the separate, unmodified
-timsoret/deckard-ffmpeg project (LGPL-2.1-or-later) and the CC0 1.0 Flower
-fixture; they keep their own licenses.
