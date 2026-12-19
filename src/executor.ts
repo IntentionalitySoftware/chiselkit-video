@@ -3,7 +3,7 @@ import { join } from "node:path";
 import type { JobExecutor, JobRequest, JobResult, MediaRef, Outcome } from "@chiselkit/brain";
 import { hash } from "./model.ts";
 import { backendVersion, parsePlan } from "./render.ts";
-import { render, sha256 } from "./local.ts";
+import { render, sha256, type LocalOptions } from "./local.ts";
 
 export async function readOutput(directory: string, ref: MediaRef) {
   const data = await readFile(join(directory, hash.parse(ref.sha256)));
@@ -11,7 +11,7 @@ export async function readOutput(directory: string, ref: MediaRef) {
   return data;
 }
 
-export function localExecutor(directory: string): JobExecutor {
+export function localExecutor(directory: string, options: LocalOptions = {}): JobExecutor {
   const active = new Map<string, { controller: AbortController; done: Promise<Outcome<JobResult>> }>();
   const receipt = (key: string) => join(directory, `${hash.parse(key)}.json`);
 
@@ -32,7 +32,7 @@ export function localExecutor(directory: string): JobExecutor {
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
       }
-      const { data, ref } = await render(plan, signal, job.inputRefs);
+      const { data, ref } = await render(plan, signal, job.inputRefs, options);
       signal.throwIfAborted();
       await mkdir(directory, { recursive: true });
       await writeFile(join(directory, ref.sha256), data);
