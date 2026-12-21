@@ -1,58 +1,141 @@
-# ChiselKit Video — local headless prototype
+# ChiselKit Video
 
-Use `@chiselkit/video` by itself for deterministic timeline editing, JSON checkpoints, exact changes, undo and render planning. The package contains the ESM Kit and declarations; its only runtime dependency is Zod. It does not require Brain, a database, a Worker, native codecs or credentials. The optional source adapter in this checkout attaches the same Kit to real ChiselKit Brain.
+**A headless timeline editor an AI agent can drive, diff, undo and hand to a renderer, without ever writing an FFmpeg command line.**
 
-## Standalone
+Ask an agent to *"drop the first second, cut the dead middle, and make the opening shot mirrored black-and-white."* The usual answer is a hand-assembled `ffmpeg -filter_complex …` string. That works until the next message, *"actually, put the middle back,"* because there is no record of what changed, no undo, and no way to check the edit before spending CPU on a render.
 
-From this checkout, run `npm run test:standalone` with Node 24.12+ and the development toolchain installed. It builds just the standalone entry, packs it, and uses a fresh temporary consumer with only Video and Zod installed. It checks the consumer under strict TypeScript with no ambient types, runs it with global module search disabled, verifies Brain and host packages cannot resolve and checks JSON restore, replay, undo, invalid edits and planning. No Brain or native binaries are needed for this test. To use the Kit elsewhere, run `npm pack` here and install the local tarball in the consumer; nothing is published.
+ChiselKit Video treats the edit as data. A timeline is a small JSON document of media assets (identified by SHA-256), tracks and clips. You or your agent send intent-level edits such as `trim`, `split`, `rippleDelete` and `setEffect`, and get back three things:
+
+- **the new timeline**, validated as a whole, so a bad batch never half-applies;
+- **the exact net change and its inverse**, so you can replay, review or undo the edit;
+- **a render plan** on request: typed, allow-listed segments that name content hashes, never file paths or command-line text.
+
+> **Status: local, headless prototype.** `@chiselkit/video` is not published to npm; you build and pack it from this checkout. The standalone Kit *plans* renders but never renders anything itself, and its only runtime dependency is [Zod](https://zod.dev). Rendering in this repository is done by a separately built, unmodified [Deckard](https://github.com/timsoret/deckard-ffmpeg) CLI running as an external local process. Durable history comes from the optional [ChiselKit Brain](https://github.com/IntentionalitySoftware/chiselkit-brain) runtime, which is a different thing from the Deckard CLI. You need neither to edit.
+
+## A real edit, start to finish
+
+The source is MDN's CC0 *Flower* clip: 5.005 seconds of video, 960×540 at 30000/1001 fps. One batch trims the first second, splits out the middle second and ripple-deletes it, then mirrors and desaturates the opening shot.
 
 ```ts
-import { empty, kit, planRender, type Asset, type Inputs } from "@chiselkit/video";
+import { empty, kit, planRender, trace, type Asset } from "@chiselkit/video";
 
-function mirror(asset: Asset, inputs: Inputs) {
-  const start = kit.apply(empty(), [
-    { op: "addAsset", asset },
-    { op: "addClip", clip: { id: "take", source: asset.id, track: "v1",
-      startMs: 0, inMs: 0, outMs: asset.durationMs } },
-  ], inputs);
-  if (!start.ok) return start;
-  const saved = kit.checkpoint(start.value.state);
-  const edit = kit.apply(kit.restore(saved), [
-    { op: "setEffect", id: "take", effect: { id: "mirror", kind: "hflip" } },
-  ], inputs);
-  if (!edit.ok) return edit;
-  const { state, changes, previous } = edit.value;
-  return { state, changes, previous, render: planRender(state, { mode: "cut" }) };
+const inputs = { clockMs: 0, seed: "demo", timeZone: "UTC" };
+const flower: Asset = {
+  id: "0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451",
+  size: 1128375, mediaType: "video/mp4", durationMs: 5005, streams: ["audio", "video"],
+};
+
+const imported = kit.apply(empty(), [
+  { op: "addAsset", asset: flower },
+  { op: "addClip", clip: { id: "flower", track: "v1", source: flower.id, startMs: 0, inMs: 0, outMs: 5005 } },
+], inputs);
+if (!imported.ok) throw new Error(imported.message);
+const before = imported.value.state;
+
+const edit = kit.apply(before, [
+  { op: "trim", id: "flower", inMs: 1001, outMs: 5005 },
+  { op: "split", id: "flower", atMs: 1001, rightId: "discard" },
+  { op: "split", id: "discard", atMs: 2002, rightId: "ending" },
+  { op: "rippleDelete", id: "discard" },
+  { op: "setEffect", id: "flower", effect: { id: "mirror", kind: "hflip" } },
+  { op: "setEffect", id: "flower", effect: { id: "mono", kind: "grayscale" } },
+], inputs);
+if (!edit.ok) throw new Error(edit.message);
+const { state, changes, previous } = edit.value;
+
+const undo = kit.apply(state, previous, inputs);
+const saved = JSON.stringify(kit.checkpoint(state));
+
+console.dir({
+  clips: state.clips.map(c => `${c.id}: source [${c.inMs}, ${c.outMs}) at ${c.startMs} ms`),
+  changes, previous,
+  undoRestoresOriginal: undo.ok && JSON.stringify(undo.value.state) === JSON.stringify(before),
+  checkpointRoundTrips: JSON.stringify(kit.restore(JSON.parse(saved))) === JSON.stringify(state),
+  at1500ms: trace(state, { track: "v1", atMs: 1500 }),
+  overlap: kit.apply(state, [{ op: "moveClip", id: "ending", startMs: 999 }], inputs),
+  render: planRender(state, { mode: "cut" }),
+}, { depth: null });
+```
+
+Here is what that gives you.
+
+**The timeline.** `flower` now plays source `[1001, 2002)` ms at the start of the timeline, mirrored and then grayscale. A new clip, `ending`, plays source `[3003, 5005)` ms immediately after it at 1001 ms. Times are integer milliseconds and every range is half-open. The temporary `discard` clip never appears in the result.
+
+**The change and its inverse.** `changes` is one net patch that puts the two clips and removes nothing. Apply it to the original timeline to replay the edit anywhere: another process, a test, a code review. `previous` is the inverse patch: it removes `ending` and restores `flower` to `[0, 5005)` with no effects. Applying it to the edited timeline gives back the original exactly (`undoRestoresOriginal: true`). `kit.checkpoint` returns a normalized plain-JSON copy you can store anywhere and `kit.restore` reads it back.
+
+**Answers about the timeline.** `trace` maps a timeline position to its source. At 1500 ms you are in `ending`, at source 3502 ms, with no effects.
+
+**Typed refusals.** Mistakes come back as values, not exceptions or partial state. Moving `ending` to 999 ms would overlap `flower`, so the whole batch is rejected:
+
+```json
+{ "ok": false, "code": "InvalidEdit", "message": "Overlap: ending" }
+```
+
+**The render plan.** `planRender` compiles the timeline into a semantic plan plus content references, ready for a host to hand to an executor:
+
+```json
+{
+  "kind": "preview",
+  "capabilities": { "hardware": "cpu", "runtime": "deckard-ffmpeg" },
+  "version": "deckard-v1",
+  "plan": {
+    "mode": "cut",
+    "version": "deckard-v1",
+    "segments": [
+      { "source": "0cd83d94…78924451", "inMs": 1001, "outMs": 2002, "filters": ["hflip", "grayscale"] },
+      { "source": "0cd83d94…78924451", "inMs": 3003, "outMs": 5005, "filters": [] }
+    ]
+  },
+  "inputRefs": [{ "sha256": "0cd83d94…78924451", "size": 1128375, "mediaType": "video/mp4" }]
 }
 ```
 
-`inputs` is `{ clockMs: number, seed: string, timeZone: string }`; current edits use caller-allocated IDs and need no clock or randomness. Checkpoints are normalized JSON copies, not storage handles. Apply `changes` to the same original state to replay, or `previous` to the edited state to undo. `planRender` returns content references and a semantic plan only. The Kit does not create host revisions, keys or receipts. `src/local.ts` is a separate, optional Node-only fixture renderer. The standalone package excludes that bridge, all Brain bindings and binaries.
+(Hashes are shortened here; the real output carries all 64 hex digits.) The plan is not a command line. Turning it into argv and a filtergraph happens later, on the host, in [`src/local.ts`](src/local.ts). Anything the preview renderer cannot do comes back as `UnsupportedRender` rather than being silently dropped. Add a caption to this timeline and `planRender` returns `{ ok: false, code: "UnsupportedRender", message: "Deckard preview does not support captions" }`.
 
-## Reproduce on an Apple Silicon Mac
+`inputs` is `{ clockMs, seed, timeZone }`. Current edits need no clock or randomness because IDs are allocated by the caller, but the Kit takes them explicitly so it never reads a host clock or RNG.
 
-For the **optional Brain integration** use Node 24.12+ (verified with 24.24.0), npm, ChiselKit Brain pinned in `brain-pin.json` (revision `baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae`, a clean detached checkout at `../.pins/chiselkit-brain-baf87dc`, created with `git clone https://github.com/IntentionalitySoftware/chiselkit-brain.git ../.pins/chiselkit-brain-baf87dc && git -C ../.pins/chiselkit-brain-baf87dc checkout --detach baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae`) with `jsonBackend`, `node` and `cloudflare` exports, and locally built `native/bin/{ffmpeg,ffprobe}`, `native/lib/` and `native/fixtures/input.mp4`. See [native setup, license and source pins](native/README.md); no native build happens in npm scripts, and this repository contains no FFmpeg/Deckard source, binaries or media. For a fresh source checkout run `npm ci --ignore-scripts --no-audit --no-fund` first. For Brain only, link the pin with `npm install --no-save --offline --ignore-scripts --no-audit --no-fund ../.pins/chiselkit-brain-baf87dc`; the manifest and lockfile stay Brain-free. `test/brain-pin.test.ts` fails if the link resolves anywhere else, the checkout is dirty or not at the pinned revision. `test/surface.test.ts` derives the Workers RPC surface of `VideoService`, `VideoObject` and the default export in local workerd and fails on any name outside the allow-list granted by Brain's `tests/surface.test.ts` at that revision; it also checks that Brain objects are addressed only by name (`getByName`/`idFromName`), never `idFromString`/`newUniqueId`.
+## Try it
 
-The `brain-node` and `brain-cloudflare-do` adapters are the `@chiselkit/brain/node` and `@chiselkit/brain/cloudflare` entry points, respectively. The revision RPC is still `brain.head(ctx)`. See the [ChiselKit Brain repository](https://github.com/IntentionalitySoftware/chiselkit-brain/tree/baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae) at the pinned revision.
+You need Node 24.12 or newer and npm.
 
 ```sh
+git clone https://github.com/IntentionalitySoftware/chiselkit-video.git
 cd chiselkit-video
+npm ci --ignore-scripts --no-audit --no-fund
 npm run test:standalone
-npm run check
-npm test
-npm run prove:standalone
-npm run prove
-npm run prove:workerd
 ```
 
-`prove:standalone` initializes the same imported Flower timeline in an isolated package consumer and one Brain SQLite document. It uses identical explicit inputs, compares the entire successful domain result (`state`, `changes`, `previous`), the typed overlap rejection and the render spec before host pinning. The Node proof harness passes the isolated consumer’s spec directly to Deckard without a cache. Brain calls a separately injected executor with a fresh empty store. The script compares actual bytes before writing `proof/brain/{standalone.mp4,brain.mp4,parity.json}`. Both cuts measured 212,945 bytes with the SHA-256 below. Brain also independently checks viewer refusal, write retries, history, catch-up and a cold reopen. This test starts **after** import, so its edit is tx 1; the two longer host regressions start empty and import at tx 1, so their edit is tx 2. Both yield the same edited digest.
+`test:standalone` builds only the standalone entry, packs it, and installs it into a fresh temporary consumer that contains nothing but Video and Zod. It type-checks that consumer under strict TypeScript with no ambient types, runs it with global module search disabled, confirms Brain and host packages cannot be resolved, and checks JSON restore, replay, undo, a rejected edit and render planning. It needs no Brain, native binaries, database, Worker or credentials.
 
-`prove` writes `node-proof.json`, `before.png`, `edited.png` and `edited.mp4` in the supplied directory (default `proof/brain/`). It closes/reopens SQLite and verifies the recovered project and completed job. `prove:workerd` needs that JSON; it runs the same procedure through a test client → private `VideoService` RPC → `VideoObject` → private render binding → local process. It checks that public fetch returns 404, compares domain results, plans, keys, receipts, executor invocations and uncached render hashes against Node, then writes `workerd-proof.json`. Miniflare 4.20260515.0 launches local workerd 1.20260515.1. The HTTP test harness exists only in the local script; there is no public route. Both proofs use fresh temporary directories and remove them afterward.
+To run the example above yourself, pack the Kit and install the tarball into a scratch project next to the checkout:
 
-`playback` is optional. It verifies the edited MP4's SHA-256 against the workerd proof, transcodes it to `proof/brain/playback.mp4` using Apple H.264 VideoToolbox for browser viewing and counts the decoded frames. Only the software render and PNG are compared byte for byte, not the H.264 derivative.
+```sh
+npm pack
+mkdir ../video-try && cd ../video-try
+npm init -y
+npm install ../chiselkit-video/chiselkit-video-0.1.0.tgz
+```
 
-Where a preserved local baseline exists, `npm run compare:original` also compares both new proofs with the preserved pre-`JobExecutor` baseline in `proof/`, writing `proof/brain/comparison.json`. The command requires those original files, which are not in this repository; it is not part of a clean first run. Generated `proof/` outputs are ignored by Git.
+Save the example as `edit.mts` in `video-try`, then run `node edit.mts`. `npm pack` builds `dist/` first; the tarball holds only the ESM Kit, its type declarations, `package.json`, the README and the license.
 
-## Opt into Brain for one document
+## How the pieces fit
+
+```mermaid
+flowchart LR
+  A[Agent or app] -- semantic edits --> K["Video Kit<br/>kit.apply"]
+  K -- "state, changes, previous" --> A
+  K -- planRender --> P["Render spec<br/>plan + content refs"]
+  B["ChiselKit Brain<br/>(optional)"] -. "journal, history,<br/>pinned jobs" .-> K
+  P --> H[Host JobExecutor]
+  H -- "separate process" --> D["Deckard CLI<br/>(external, LGPL)"]
+  D -- "bytes stored by SHA-256" --> H
+```
+
+The Kit owns the timeline and the plan. The host owns media, compute and where a job runs. Brain, when you add it, owns durable history. Media bytes never enter the timeline or Brain; only content-addressed references cross those boundaries.
+
+## Optional: durable history with ChiselKit Brain
+
+[`src/brain.ts`](src/brain.ts) attaches the same Kit to [ChiselKit Brain](https://github.com/IntentionalitySoftware/chiselkit-brain/tree/baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae) through Brain's `jsonBackend(kit)`. Brain then supplies what a single in-memory edit cannot: tenant checks, actors, a monotonic `tx`, request receipts for retries, optimistic-concurrency conflicts, history and branching, `changesSince` catch-up, and render jobs pinned to an exact revision.
 
 ```ts
 import { openNodeBrain } from "@chiselkit/brain/node";
@@ -69,21 +152,49 @@ const brain = videoClient(runtime);
 // await runtime.close()
 ```
 
-`src/brain.ts` uses Brain’s `jsonBackend(kit)` to map `changes` to `Written.changes.edits` and retain `previous`. It adds transition, trace, integrity and summary hooks. See `scripts/standalone-proof.ts` and `scripts/exercise.ts` for running examples. Expose the validated Video client/service, not a raw Brain client. `videoClient` checks initial state and re-derives expected jobs from pinned historical reads; a substituted plan with a valid revision fails `PlanMismatch`. Brain handles tenant checks, actor, monotonic tx, request receipts, conflicts, branch/history, job status, revision pin and job keys. `src/render.ts` compiles an allowlisted numeric/enum plan, never CLI text. `src/local.ts` verifies the input hash and manifest, probes video duration, builds scoped argv and filtergraphs locally and calls `execFile` without a shell. It streams the SHA-256 of the host-owned input (default `native/fixtures/input.mp4`, overridable with the `input` option) and keeps a bounded in-memory `ProbeCache` of hash, size and probed metadata keyed by resolved path. Any change to device, inode, size, mtime or ctime invalidates the entry, and a cache hit still checks the requested `inputRefs`. Inputs that change during a probe or render fail. Probing accepts any MOV/MP4 video stream with a positive integer width and height, a valid frame rate and time base, a finite duration and a zero start time. Each native process gets `timeoutMs` (default 300,000 ms); `AbortSignal` cancellation is unchanged. `localExecutor(directory, options)` passes the same options through. `src/executor.ts` handles cancellation and stores verified content by SHA-256 alongside per-job receipts outside SQLite. Only references cross back. The filtergraph in the JSON proof is from a separate native rerender, not persisted in Brain.
+Expose the validated `videoClient`, not a raw Brain client. It checks the initial state and re-derives the expected job from a pinned historical read, so a substituted plan with a valid revision fails with `PlanMismatch`. The revision RPC is still `brain.head(ctx)`. [`scripts/exercise.ts`](scripts/exercise.ts) and [`scripts/standalone-proof.ts`](scripts/standalone-proof.ts) are complete running examples.
 
-Video emits a typed `JobSubmission` with `capabilities: { hardware: "cpu", runtime: "deckard-ffmpeg" }`, `pinnedRevision`, `inputRefs`, kind, version, plan and caller delivery controls. The host injects one `JobExecutor` directly. There is **no placement selection** in the timeline or Brain. `execute(JobRequest)` resolves to a typed result with `artifactRefs` when rendering finishes; `status(key)` reports coarse progress (0.1 active or 1 complete), and `cancel(key)` aborts local work best-effort. Duplicate active requests share a promise and completed requests verify the cached bytes. The private workerd binding forwards these three methods to the same Node executor. The test-only stub in `test/executor.test.ts` verifies the injection boundary; both end-to-end proofs use the real executor.
+Video emits a typed `JobSubmission` with `capabilities: { hardware: "cpu", runtime: "deckard-ffmpeg" }`, `pinnedRevision`, `inputRefs`, kind, version, plan and caller delivery controls. The host injects one `JobExecutor` with `execute`, `status` and `cancel`; there is no placement logic in the timeline or in Brain. [`src/executor.ts`](src/executor.ts) is the local executor: it shares duplicate active requests, verifies cached bytes, cancels best-effort and stores output by SHA-256 with per-job receipts outside SQLite. Only references come back.
 
-## Timeline contract
+Brain is pinned in [`brain-pin.json`](brain-pin.json) at revision `baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae` and linked from a clean detached checkout beside this one. The manifest and lockfile stay Brain-free:
 
-- One asset per lowercase SHA-256 with byte count, MIME, available streams and duration. No paths, bytes, opaque effect arguments or arbitrary filters. Default tracks: `v1`, `a1`, `c1`. Named tracks can be added. A video clip only uses video; add a separate audio clip for sound.
-- IDs are caller-allocated; canonical arrays are ordered by ID, effect chains by application order. Integer millisecond endpoints are half-open. Source speed is 0.25–4 with thousandth precision and must yield integral timeline milliseconds. Split points must map exactly to integral source milliseconds. Audio gain is linear 0–8. Bounds, references, duplicate IDs, stream kinds, effects and same-track overlap are checked on the final state of an atomic batch.
-- `trim` keeps the timeline start. `split` takes an absolute timeline point and a new right ID. `rippleDelete` closes only the deleted duration on that track. `moveClip` preserves track kind. Adjacent endpoints form cuts; optional dissolve/wipe records join adjacent video clips, and outgoing edges follow a split. `addCaption` uses a caption lane. `setEffect` replaces in place by ID or appends; upscale/frame-generation nodes carry model hashes and typed parameters.
-- Each batch returns **one net patch** of changed rows and removed IDs, plus the inverse patch in `previous`. No transient split ID leaks into a net diff. `diffLimit: 0` suppresses that patch in the write response while `changesSince` remains exact. Apply inverse edits with the correct `baseTx`. `trace` maps track/time to source/effects or caption. `describe` bounds UTF-8 JSON bytes, prioritizing counts, lanes and time-ordered clip summaries over full detail.
-- See `src/model.ts` for caps: 128 assets, 32 tracks, 512 clips and captions each, 512 transitions, 8 effects per clip, 64 edits per call, 512 KiB graph and 32 KiB description. These are conservative prototype guardrails, not measured memory maxima. Both hosts accepted a 392,120-byte graph with 512 clips and 512 captions, described it in 2,019 of 2,048 bytes and rejected clip 513 with `VideoTooLarge` without advancing tx.
+```sh
+git clone https://github.com/IntentionalitySoftware/chiselkit-brain.git ../.pins/chiselkit-brain-baf87dc
+git -C ../.pins/chiselkit-brain-baf87dc checkout --detach baf87dc7f03f4ad0384c5f0c0fc371d75cf208ae
+npm install --no-save --offline --ignore-scripts --no-audit --no-fund ../.pins/chiselkit-brain-baf87dc
+```
 
-## Measured edit
+[`test/brain-pin.test.ts`](test/brain-pin.test.ts) fails if the link resolves anywhere else, or if that checkout is dirty or at another revision. Brain's `brain-node` and `brain-cloudflare-do` adapters are its `@chiselkit/brain/node` and `@chiselkit/brain/cloudflare` entry points. [`worker/index.ts`](worker/index.ts) hosts the same backend in local workerd behind a private `VideoService` RPC. [`test/surface.test.ts`](test/surface.test.ts) derives the Workers RPC surface of `VideoService`, `VideoObject` and the default export, fails on any name outside the allow-list granted by Brain's `tests/surface.test.ts` at that revision, and checks that Brain objects are addressed only by name (`getByName`/`idFromName`), never `idFromString`/`newUniqueId`.
 
-Input: MDN CC0 Flower `0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451`. Use the **5.005 s video**, not 5.055 s container. Agent tx 2 trims, splits twice, ripple-deletes the middle, mirrors and desaturates the first retained clip. Net change: `flower` now plays source [1001,2002) ms at 0, `ending` plays [3003,5005) ms at 1001. The inverse restores `flower` [0,5005) and removes `ending`. Both hosts returned digest `7e083c67e0d2a080d427345142c0aeb641c3c2151951e28251a486a453f76263`. The proof checks `changesSince`, actor, stale and mismatched requests, A/B fork, inverse, `revertTo` and historical rendering.
+## Optional: render locally with Deckard
+
+Rendering uses [timsoret/deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg), unmodified and run only as a separate process. This repository contains no FFmpeg or Deckard source, binaries or media, and no npm script compiles anything native. [`native/README.md`](native/README.md) explains how to build `native/bin/{ffmpeg,ffprobe}` and `native/lib/` on an Apple Silicon Mac, how to download the Flower fixture to `native/fixtures/input.mp4`, and the source pins, checksums and licenses involved.
+
+[`src/local.ts`](src/local.ts) is the Node-only bridge. It is not part of the packaged Kit. It streams and verifies the SHA-256 of the host-owned input (default `native/fixtures/input.mp4`, overridable with the `input` option), probes it, builds scoped argv and filtergraphs from the allow-listed plan, and calls `execFile` without a shell. Hashes and probe results are cached in memory, keyed by resolved path; any change to device, inode, size, mtime or ctime invalidates the entry, and inputs that change during a probe or render fail. Each native process gets `timeoutMs` (default 300,000 ms) and honors `AbortSignal` cancellation.
+
+With Brain linked and the native tools built, the full suite and proofs run from the checkout:
+
+```sh
+npm run check
+npm test
+npm run prove:standalone
+npm run prove
+npm run prove:workerd
+```
+
+- `prove:standalone` runs the same Flower edit in the isolated package consumer and in one Brain SQLite document with identical inputs, compares the full domain result, the typed overlap rejection and the render spec, renders both and requires identical bytes.
+- `prove` runs the edit through Brain on Node, renders, closes and reopens SQLite, verifies the recovered project and completed job, and writes `node-proof.json`, `before.png`, `edited.png` and `edited.mp4` to the given directory (default `proof/brain/`).
+- `prove:workerd` needs that JSON. It repeats the procedure through a test client, the private `VideoService` RPC, `VideoObject` and a private render binding in local workerd (Miniflare 4.20260515.0), checks that public fetch returns 404, and compares results, plans, keys, receipts, executor calls and uncached render hashes against Node.
+- `npm run playback` is optional and Mac-only: it transcodes the verified MP4 with Apple VideoToolbox H.264 for browser viewing. Only the software render and PNGs are compared byte for byte.
+- `npm run compare:original` compares against a preserved pre-`JobExecutor` baseline that is not in this repository, so it is not part of a first run.
+
+The proofs use fresh temporary directories and remove them afterward. Generated `proof/` output is ignored by Git.
+
+## What has been measured
+
+The edit above, run through Brain on both Node and local workerd, produced the edited timeline digest `7e083c67e0d2a080d427345142c0aeb641c3c2151951e28251a486a453f76263` on both hosts. The proofs also check `changesSince`, actors, stale and mismatched requests, an A/B fork, the inverse, `revertTo` and rendering from history. Retries did not cause extra native runs: each host made three native executions.
+
+On an Apple Silicon Mac, the rendered outputs were:
 
 | Output | SHA-256 |
 |---|---|
@@ -91,14 +202,61 @@ Input: MDN CC0 Flower `0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead7
 | Edited PNG | `2236bf93ba1843bdca0ad45b8c38e0df007160bfab0f1e0990db00efd2bb0f75` |
 | Edited MPEG-4 Part 2 MP4 | `daa6e112ba603eff2968883c7bd022a0ca971c7a53ed69fa4862efe9a1275e60` |
 
-Three native executions per host despite retries. All three outputs matched separate fresh encodes bypassing job receipts and the original baseline. Capabilities and revised semantic fields changed the plan hashes and tenant job keys (cut `d6a9697e…` → `5f54efe0…`), not the edit, undo, filtergraphs, executor version or bytes. Native tests compare the first image to an independently selected frame 30 and decode all 90 frames: 30 monochrome followed by 60 color. Output is 480×270, 30000/1001 fps, 3.003 s. Seeded tests also cover 100 split/ripple/undo sequences.
+The edited MP4 is 480×270 at 30000/1001 fps and 3.003 s long. All 90 frames decode: 30 monochrome, then 60 in color. These hashes repeat on the same machine and binary. They are not a cross-platform claim: an x86 build produces a different MP4. Seeded tests also cover 100 random split, ripple and undo sequences.
 
-## Boundaries
+## Timeline rules
 
-Only a single contiguous video lane from one host-owned local input, 1× speed, hard cuts and ordered mirror/grayscale effects render. Up to 24 segments, 67 ms minimum each, 30 s total; physical frames are quantized by Deckard to the source cadence. Poster means first output frame. Gaps, layers, mixed sources, audio clips, captions, transitions, GPU/model nodes and retiming fail explicitly rather than being dropped. No cross-machine codec bit-exactness claim, GPU worker, multi-tenant media ACLs, distributed job queue, remote object store, production host configuration, generated release contract or deployment. The local backend trusts the host-owned input and cache directory; the service binding is not a general upload or arbitrary command service.
+- **Assets.** One per lowercase SHA-256, with byte count, MIME type, available streams and duration. No paths, bytes, opaque effect arguments or arbitrary filters.
+- **Tracks.** `v1`, `a1` and `c1` exist by default and you can add named tracks. A video clip uses only the video stream, so sound needs its own audio clip.
+- **Time.** Endpoints are integer milliseconds and half-open. Speed is 0.25–4 with thousandth precision and must yield whole timeline milliseconds. Split points must map exactly to whole source milliseconds. Audio gain is linear, 0–8.
+- **Edits.** `trim` keeps the clip's timeline start. `split` takes an absolute timeline point and an ID for the new right half. `rippleDelete` closes the gap only on that track. `moveClip` cannot change a clip's track kind. `addCaption` uses a caption lane. Dissolve and wipe transitions join adjacent video clips. `setEffect` replaces an effect by ID or appends it; upscale and frame-generation nodes carry model hashes and typed parameters.
+- **Batches.** IDs are caller-allocated. Bounds, references, duplicate IDs, stream kinds, effects and same-track overlap are checked on the final state of each atomic batch. Each batch returns one net patch plus its inverse; transient IDs never leak into it.
+- **Caps.** Up to 128 assets, 32 tracks, 512 clips, 512 captions, 512 transitions, 8 effects per clip, 64 edits per call, a 512 KiB graph and 32 KiB descriptions (see [`src/model.ts`](src/model.ts)). These are conservative prototype guardrails, not measured memory limits. `describe` returns a byte-bounded summary that puts counts, lanes and time-ordered clips first.
 
-`video-v1` / `deckard-v1` are local prototype identities. No migration or backward-compatible release is promised; keep this checkout and matching Brain when reopening local journals. No native source, binaries or fixture are embedded in the Worker. Retain all Deckard LGPL-2.1+ notices in `native/notices/`.
+## Limits
+
+This is a prototype, and it is explicit about what it does not do.
+
+- **Rendering is narrow.** Only a single contiguous video lane from one host-owned local input renders, at 1× speed, with hard cuts and ordered mirror/grayscale effects. Up to 24 segments, each at least 67 ms, totalling 30 s or less. The preview is 480×270 and silent; Deckard quantizes frames to the source cadence; a poster is the first output frame.
+- **Everything else is refused, not dropped.** Gaps, layers, mixed sources, audio clips, captions, transitions, GPU/model nodes and retiming can be edited but return `UnsupportedRender` when planned.
+- **No production story yet.** There is no cross-machine codec bit-exactness, GPU worker, multi-tenant media ACLs, distributed job queue, remote object store, production host configuration, generated release contract or deployment. The local backend trusts the host-owned input and cache directory. The service binding is not a general upload or arbitrary-command service.
+- **No compatibility promise.** `video-v1` and `deckard-v1` are local prototype identities with no migration path. Keep this checkout and its matching Brain revision if you reopen local journals.
+
+## Repository map
+
+| Path | What it is |
+|---|---|
+| [`src/index.ts`](src/index.ts) | The standalone Kit: `kit`, `planRender`, `trace`, `describe`, `checkpoint` |
+| [`src/model.ts`](src/model.ts) | Timeline and edit schemas, caps and error codes |
+| [`src/timeline.ts`](src/timeline.ts) | Edit semantics, normalization, integrity checks and patches |
+| [`src/render.ts`](src/render.ts) | Timeline-to-plan compiler for the Deckard preview |
+| [`src/brain.ts`](src/brain.ts) | Optional Brain backend and validated client |
+| [`src/executor.ts`](src/executor.ts), [`src/local.ts`](src/local.ts) | Local `JobExecutor` and the Node-only Deckard bridge |
+| [`worker/index.ts`](worker/index.ts) | Local workerd host with private RPC |
+| [`consumer/`](consumer/) | The isolated consumer used by `test:standalone` |
+| [`test/`](test/), [`scripts/`](scripts/) | Tests and proof harnesses |
+| [`native/`](native/) | Deckard build and fixture scripts, plus license notices |
 
 ## License
 
-ChiselKit Video's own code and documentation are released under the [MIT License](LICENSE), Copyright (c) 2026 Intentionality Software. Deckard/FFmpeg is a separate, unmodified upstream project ([timsoret/deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg) at `711a7e0d6e0385b75f21b073873561b4479588c9`) licensed LGPL-2.1-or-later and is used only as an external process; its notices are preserved in `native/notices/` and are not covered by the MIT License. The Flower fixture is CC0 1.0 (`native/notices/flower-LICENSE`) and is downloaded by `native/fixture.sh`, not stored here.
+ChiselKit Video's own code and documentation are released under the [MIT License](LICENSE), Copyright (c) 2026 Intentionality Software.
+
+Deckard/FFmpeg is a separate, unmodified upstream project ([timsoret/deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg) at `711a7e0d6e0385b75f21b073873561b4479588c9`) licensed LGPL-2.1-or-later and used only as an external process. Its notices are preserved in [`native/notices/`](native/notices/) and are not covered by the MIT License. No native source, binaries or fixture are embedded in the Worker. Keep all Deckard LGPL-2.1+ notices in `native/notices/`.
+
+The Flower fixture is CC0 1.0 ([`native/notices/flower-LICENSE`](native/notices/flower-LICENSE)), from the MDN Interactive Examples contributors, and is downloaded by [`native/fixture.sh`](native/fixture.sh), not stored here.
+
+---
+
+## ChiselKit
+
+ChiselKit is a family of headless, deterministic document and tool engines built for both AI agents and people:
+
+- [ChiselKit Brain](https://github.com/IntentionalitySoftware/chiselkit-brain) — Optional TypeScript runtime for journals, snapshots, undo, and external jobs.
+- [ChiselKit Calendar](https://github.com/IntentionalitySoftware/chiselkit-calendar) — Headless RFC 5545 calendar, recurrence, time-zone, and slot-finding engine.
+- [ChiselKit Deck](https://github.com/IntentionalitySoftware/chiselkit-deck) — Early prototypes for measured-fit slide layouts and editable PPTX/PDF export.
+- [ChiselKit Diagram](https://github.com/IntentionalitySoftware/chiselkit-diagram) — Feasibility research and plan for semantic graph editing and layout.
+- [ChiselKit Doc](https://github.com/IntentionalitySoftware/chiselkit-doc) — Headless Word and Markdown review engine with proposals and replay.
+- [ChiselKit Ledger](https://github.com/IntentionalitySoftware/chiselkit-ledger) — Phase 0 contract and verified fixtures for double-entry accounting.
+- [ChiselKit Plan](https://github.com/IntentionalitySoftware/chiselkit-plan) — Stage 0 specification and verified reference for project scheduling.
+- [ChiselKit Sheet](https://github.com/IntentionalitySoftware/chiselkit-sheet) — Headless Rust/WASM spreadsheet engine compatible with Excel formulas.
+- [ChiselKit Video](https://github.com/IntentionalitySoftware/chiselkit-video) — Headless timeline editor prototype with deterministic render planning.
