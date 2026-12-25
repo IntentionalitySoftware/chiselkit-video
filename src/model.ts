@@ -4,6 +4,7 @@ export const limits = {
   assets: 128, tracks: 32, clips: 512, captions: 512, transitions: 512,
   effects: 8, edits: 64, captionChars: 512, graphBytes: 512 * 1024,
   describeBytes: 32 * 1024, timelineMs: 86_400_000, renderClips: 24, renderMs: 30_000,
+  displayPixels: 16_384, previewEdge: 480,
 } as const;
 
 const obj = z.strictObject;
@@ -11,9 +12,11 @@ const id = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const ms = z.number().int().min(0).max(limits.timelineMs);
 export const hash = z.string().regex(/^[0-9a-f]{64}$/);
 const kind = z.enum(["video", "audio"]);
+const pixels = z.number().int().min(1).max(limits.displayPixels);
 const asset = obj({
   id: hash, size: z.number().int().positive().safe(), mediaType: z.enum(["video/mp4", "audio/mp4", "audio/wav"]),
   durationMs: ms.positive(), streams: z.array(kind).min(1).max(2),
+  display: obj({ width: pixels, height: pixels }).optional(),
 });
 const track = obj({ id, kind: z.enum(["video", "audio", "caption"]) });
 export const effect = z.discriminatedUnion("kind", [

@@ -44,8 +44,8 @@ test("fresh MP4s are byte-identical; decode all 90 frames and verify monochrome-
 
 test("native boundary rejects arbitrary filters, paths, stale metadata and missing content", async () => {
   const segment = cut.segments[0]!;
-  assert.throws(() => filtergraph({ ...cut, segments: [{ ...segment, filters: ["scale" as "hflip"] }] }));
-  assert.throws(() => filtergraph({ ...cut, segments: [{ ...segment, source: "/tmp/input.mp4" }] }));
+  assert.throws(() => filtergraph({ ...cut, segments: [{ ...segment, filters: ["scale" as "hflip"] }] }, []));
+  assert.throws(() => filtergraph({ ...cut, segments: [{ ...segment, source: "/tmp/input.mp4" }] }, []));
   await assert.rejects(render(cut, undefined, []), /manifest/);
   await assert.rejects(render({ ...cut, segments: [{ ...segment, source: "f".repeat(64) }] }), /content reference/);
   await assert.rejects(render({ ...cut, segments: [{ ...segment, outMs: 6000 }] }), /content reference/);

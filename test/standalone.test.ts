@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { empty, kit, planRender } from "../src/index.ts";
 import { isolatedConsumer } from "../scripts/isolated.ts";
-import { agentEdits, asset, importClip } from "./scenario.ts";
+import { agentEdits, asset, importClip, twoFileCut } from "./scenario.ts";
 
 test("packed Kit alone supports editing, JSON restore, changes, inverse and render planning", async () => {
   const inputs = { clockMs: 1797336000000, seed: "isolated", timeZone: "UTC" };
@@ -28,6 +28,23 @@ test("packed Kit alone supports editing, JSON restore, changes, inverse and rend
     assert.deepEqual(planRender(expected.value.state, { mode: "cut" }), { ok: true, value: result.render });
     assert.deepEqual(result.render.plan.segments.map((s: { inMs: number; outMs: number }) => [s.inMs, s.outMs]),
       [[1001, 2002], [3003, 5005]]);
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test("packed Kit alone plans a two-file cut", async () => {
+  const inputs = { clockMs: 0, seed: "isolated", timeZone: "UTC" };
+  const expected = kit.apply(empty(), twoFileCut, inputs);
+  assert.ok(expected.ok);
+  const scratch = await mkdtemp(join(tmpdir(), "chiselkit-video-test-"));
+  try {
+    const { result } = await isolatedConsumer(scratch, empty(), twoFileCut,
+      [{ op: "moveClip", id: "again", startMs: 3000 }], inputs);
+    assert.deepEqual(result.result, expected);
+    assert.deepEqual(planRender(expected.value.state, { mode: "cut" }), { ok: true, value: result.render });
+    assert.deepEqual(result.render.plan.canvas, { width: 270, height: 480 });
+    assert.equal(result.render.inputRefs.length, 2);
   } finally {
     await rm(scratch, { recursive: true, force: true });
   }
