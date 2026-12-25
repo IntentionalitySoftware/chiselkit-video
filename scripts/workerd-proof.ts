@@ -59,7 +59,7 @@ try {
     return await response.json() as Outcome<unknown>;
   });
   const proof = await exercise(brain, media, output);
-  assert.equal(dispatches, 3);
+  assert.equal(dispatches, 4);
   const invocations = verify(proof);
   assert.deepEqual({ invocations, ...proof }, reference);
   await writeFile(join(output, "workerd-proof.json"), JSON.stringify({

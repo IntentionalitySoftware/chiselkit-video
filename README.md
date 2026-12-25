@@ -23,6 +23,7 @@ const inputs = { clockMs: 0, seed: "demo", timeZone: "UTC" };
 const flower: Asset = {
   id: "0cd83d944a6ca7822b4a8306cecc60a36e859b041f6702c6a1ad9ead78924451",
   size: 1128375, mediaType: "video/mp4", durationMs: 5005, streams: ["audio", "video"],
+  display: { width: 960, height: 540 },
 };
 
 const imported = kit.apply(empty(), [
@@ -77,13 +78,14 @@ Here is what that gives you.
 {
   "kind": "preview",
   "capabilities": { "hardware": "cpu", "runtime": "deckard-ffmpeg" },
-  "version": "deckard-v1",
+  "version": "deckard-v2",
   "plan": {
     "mode": "cut",
-    "version": "deckard-v1",
+    "version": "deckard-v2",
+    "canvas": { "width": 480, "height": 270 },
     "segments": [
-      { "source": "0cd83d94…78924451", "inMs": 1001, "outMs": 2002, "filters": ["hflip", "grayscale"] },
-      { "source": "0cd83d94…78924451", "inMs": 3003, "outMs": 5005, "filters": [] }
+      { "source": "0cd83d94…78924451", "inMs": 1001, "outMs": 2002, "audio": true, "filters": ["hflip", "grayscale"] },
+      { "source": "0cd83d94…78924451", "inMs": 3003, "outMs": 5005, "audio": true, "filters": [] }
     ]
   },
   "inputRefs": [{ "sha256": "0cd83d94…78924451", "size": 1128375, "mediaType": "video/mp4" }]
@@ -93,6 +95,36 @@ Here is what that gives you.
 (Hashes are shortened here; the real output carries all 64 hex digits.) The plan is not a command line. Turning it into argv and a filtergraph happens later, on the host, in [`src/local.ts`](src/local.ts). Anything the preview renderer cannot do comes back as `UnsupportedRender` rather than being silently dropped. Add a caption to this timeline and `planRender` returns `{ ok: false, code: "UnsupportedRender", message: "Deckard preview does not support captions" }`.
 
 `inputs` is `{ clockMs, seed, timeZone }`. Current edits need no clock or randomness because IDs are allocated by the caller, but the Kit takes them explicitly so it never reads a host clock or RNG.
+
+## Cut two phone clips together
+
+A phone usually stores a portrait video sideways plus a "rotate me" flag, and two clips rarely agree on shape, frame rate or sound. This joins two files and writes a preview you can watch. It runs from this checkout, with the Deckard tools built (see [below](#optional-render-locally-with-deckard)).
+
+```ts
+import { writeFile } from "node:fs/promises";
+import { empty, kit, planRender } from "./src/index.ts";
+import { probeInput, render } from "./src/local.ts";
+
+const files = ["first.mov", "second.mov"];
+const [a, b] = await Promise.all(files.map(async input => (await probeInput({ input })).asset));
+
+const edit = kit.apply(empty(), [
+  { op: "addAsset", asset: a! }, { op: "addAsset", asset: b! },
+  { op: "addClip", clip: { id: "one", track: "v1", source: a!.id, inMs: 1010, outMs: 3510, startMs: 0 } },
+  { op: "addClip", clip: { id: "two", track: "v1", source: b!.id, inMs: 2000, outMs: 4777, startMs: 2500 } },
+], { clockMs: 0, seed: "", timeZone: "UTC" });
+if (!edit.ok) throw new Error(edit.message);
+
+const spec = planRender(edit.value.state, { mode: "cut" });
+if (!spec.ok) throw new Error(spec.message);
+const preview = await render(spec.value.plan, undefined, spec.value.inputRefs, { inputs: files });
+await writeFile("preview.mp4", preview.data);
+```
+
+- **Shape.** The first clip decides the canvas: its upright shape, with the long side at 480 pixels. A 9:16 phone clip gives 270×480. Clips of another shape are scaled to fit and get black bars, never stretched. `probeInput` records each file's upright size as the asset's optional `display`; if the first clip's asset has none, the canvas is 480×270 and the picture still keeps its shape.
+- **Sound.** Each video clip brings its own sound, so trims, splits and ripple deletes cannot pull the two apart. A file without sound plays as silence between the others. If no clip has sound, the preview has no audio stream.
+- **Timing.** Picture and sound are each cut against the timeline clock. Sound is exact to the sample. Picture lands on a 30000/1001 fps grid, so it can sit about one source frame off, and that offset does not add up over many cuts. Frames outside a trim never appear.
+- **Files.** The plan names files by SHA-256 only. The host passes paths in `inputs`, in any order, and the runner matches them by content. A missing or edited file fails the render.
 
 ## Try it
 
@@ -168,9 +200,9 @@ npm install --no-save --offline --ignore-scripts --no-audit --no-fund ../.pins/c
 
 ## Optional: render locally with Deckard
 
-Rendering uses [timsoret/deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg), unmodified and run only as a separate process. This repository contains no FFmpeg or Deckard source, binaries or media, and no npm script compiles anything native. [`native/README.md`](native/README.md) explains how to build `native/bin/{ffmpeg,ffprobe}` and `native/lib/` on an Apple Silicon Mac, how to download the Flower fixture to `native/fixtures/input.mp4`, and the source pins, checksums and licenses involved.
+Rendering uses [timsoret/deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg), unmodified and run only as a separate process. This repository contains no FFmpeg or Deckard source, binaries or media, and no npm script compiles anything native. [`native/README.md`](native/README.md) explains how to build `native/bin/{ffmpeg,ffprobe}` and `native/lib/` on an Apple Silicon Mac, how to download the two test clips to `native/fixtures/`, and the source pins, checksums and licenses involved.
 
-[`src/local.ts`](src/local.ts) is the Node-only bridge. It is not part of the packaged Kit. It streams and verifies the SHA-256 of the host-owned input (default `native/fixtures/input.mp4`, overridable with the `input` option), probes it, builds scoped argv and filtergraphs from the allow-listed plan, and calls `execFile` without a shell. Hashes and probe results are cached in memory, keyed by resolved path; any change to device, inode, size, mtime or ctime invalidates the entry, and inputs that change during a probe or render fail. Each native process gets `timeoutMs` (default 300,000 ms) and honors `AbortSignal` cancellation.
+[`src/local.ts`](src/local.ts) is the Node-only bridge. It is not part of the packaged Kit. It streams and verifies the SHA-256 of each host-owned file (`inputs` for several, `input` for one, default `native/fixtures/input.mp4`), probes it, matches it to the plan by hash, builds scoped argv and filtergraphs from the allow-listed plan, and calls `execFile` without a shell. Hashes and probe results are cached in memory, keyed by resolved path; any change to device, inode, size, mtime or ctime invalidates the entry, and inputs that change during a probe or render fail. A render fails if FFmpeg writes fewer frames than the timeline needs. Each native process gets `timeoutMs` (default 300,000 ms) and honors `AbortSignal` cancellation.
 
 With Brain linked and the native tools built, the full suite and proofs run from the checkout:
 
@@ -183,31 +215,32 @@ npm run prove:workerd
 ```
 
 - `prove:standalone` runs the same Flower edit in the isolated package consumer and in one Brain SQLite document with identical inputs, compares the full domain result, the typed overlap rejection and the render spec, renders both and requires identical bytes.
-- `prove` runs the edit through Brain on Node, renders, closes and reopens SQLite, verifies the recovered project and completed job, and writes `node-proof.json`, `before.png`, `edited.png` and `edited.mp4` to the given directory (default `proof/brain/`).
+- `prove` runs the edit and a two-file phone cut through Brain on Node, renders, closes and reopens SQLite, verifies the recovered project and completed job, and writes `node-proof.json`, `before.png`, `edited.png`, `edited.mp4` and `phones.mp4` to the given directory (default `proof/brain/`).
 - `prove:workerd` needs that JSON. It repeats the procedure through a test client, the private `VideoService` RPC, `VideoObject` and a private render binding in local workerd (Miniflare 4.20260515.0), checks that public fetch returns 404, and compares results, plans, keys, receipts, executor calls and uncached render hashes against Node.
 - `npm run playback` is optional and Mac-only: it transcodes the verified MP4 with Apple VideoToolbox H.264 for browser viewing. Only the software render and PNGs are compared byte for byte.
-- `npm run compare:original` compares against a preserved pre-`JobExecutor` baseline that is not in this repository, so it is not part of a first run.
 
 The proofs use fresh temporary directories and remove them afterward. Generated `proof/` output is ignored by Git.
 
 ## What has been measured
 
-The edit above, run through Brain on both Node and local workerd, produced the edited timeline digest `7e083c67e0d2a080d427345142c0aeb641c3c2151951e28251a486a453f76263` on both hosts. The proofs also check `changesSince`, actors, stale and mismatched requests, an A/B fork, the inverse, `revertTo` and rendering from history. Retries did not cause extra native runs: each host made three native executions.
+The edit above, run through Brain on both Node and local workerd, produced the edited timeline digest `de974fb27b58e0398b9fc7525709edb378d91f288f347f69f14cbc197cacb8cc` on both hosts. The proofs also check `changesSince`, actors, stale and mismatched requests, an A/B fork, the inverse, `revertTo` and rendering from history. Retries did not cause extra native runs: each host made four native executions, one of them the two-file cut.
 
-On an Apple Silicon Mac, the rendered outputs were:
+On Linux x86_64 with Deckard built from the pinned source, the rendered outputs were:
 
 | Output | SHA-256 |
 |---|---|
 | Before PNG | `90dce6d6821f9b679d3eb766756128be3a808eafb008ec7d19b1b471d3334eda` |
 | Edited PNG | `2236bf93ba1843bdca0ad45b8c38e0df007160bfab0f1e0990db00efd2bb0f75` |
-| Edited MPEG-4 Part 2 MP4 | `daa6e112ba603eff2968883c7bd022a0ca971c7a53ed69fa4862efe9a1275e60` |
+| Edited MPEG-4 Part 2 MP4 | `e6e92039f441ea9718fe1e65cc1571615ca431d07e0c86220b83165806400d94` |
 
-The edited MP4 is 480×270 at 30000/1001 fps and 3.003 s long. All 90 frames decode: 30 monochrome, then 60 in color. These hashes repeat on the same machine and binary. They are not a cross-platform claim: an x86 build produces a different MP4. Seeded tests also cover 100 random split, ripple and undo sequences.
+The edited MP4 is 480×270 at 30000/1001 fps and 3.003 s long. All 90 frames decode: 30 monochrome, then 60 in color. These hashes repeat on the same machine and binary. The two PNGs also match earlier Apple Silicon output. The MP4 is not a cross-platform claim: earlier versions already differed between Mac and x86, and this version has not been rendered on a Mac. Seeded tests also cover 100 random split, ripple and undo sequences.
+
+[`test/phone.test.ts`](test/phone.test.ts) cuts a real portrait iPhone recording against Flower and compares the result with the source files: picture shape, black bars, which frame plays when, and where the sound falls on both sides of each cut. A second test makes 24 cuts at awkward times and checks that the sound has not drifted. Flower's own audio track is digital silence, so the iPhone clip carries the sound checks.
 
 ## Timeline rules
 
-- **Assets.** One per lowercase SHA-256, with byte count, MIME type, available streams and duration. No paths, bytes, opaque effect arguments or arbitrary filters.
-- **Tracks.** `v1`, `a1` and `c1` exist by default and you can add named tracks. A video clip uses only the video stream, so sound needs its own audio clip.
+- **Assets.** One per lowercase SHA-256, with byte count, MIME type, available streams, duration and an optional upright `display` size. No paths, bytes, opaque effect arguments or arbitrary filters.
+- **Tracks.** `v1`, `a1` and `c1` exist by default and you can add named tracks. A video clip previews with its own file's sound. Separate audio clips can be edited but not rendered yet.
 - **Time.** Endpoints are integer milliseconds and half-open. Speed is 0.25–4 with thousandth precision and must yield whole timeline milliseconds. Split points must map exactly to whole source milliseconds. Audio gain is linear, 0–8.
 - **Edits.** `trim` keeps the clip's timeline start. `split` takes an absolute timeline point and an ID for the new right half. `rippleDelete` closes the gap only on that track. `moveClip` cannot change a clip's track kind. `addCaption` uses a caption lane. Dissolve and wipe transitions join adjacent video clips. `setEffect` replaces an effect by ID or appends it; upscale and frame-generation nodes carry model hashes and typed parameters.
 - **Batches.** IDs are caller-allocated. Bounds, references, duplicate IDs, stream kinds, effects and same-track overlap are checked on the final state of each atomic batch. Each batch returns one net patch plus its inverse; transient IDs never leak into it.
@@ -217,10 +250,11 @@ The edited MP4 is 480×270 at 30000/1001 fps and 3.003 s long. All 90 frames dec
 
 This is a prototype, and it is explicit about what it does not do.
 
-- **Rendering is narrow.** Only a single contiguous video lane from one host-owned local input renders, at 1× speed, with hard cuts and ordered mirror/grayscale effects. Up to 24 segments, each at least 67 ms, totalling 30 s or less. The preview is 480×270 and silent; Deckard quantizes frames to the source cadence; a poster is the first output frame.
-- **Everything else is refused, not dropped.** Gaps, layers, mixed sources, audio clips, captions, transitions, GPU/model nodes and retiming can be edited but return `UnsupportedRender` when planned.
+- **Rendering is narrow.** Only a single contiguous video lane renders, from one or more host-owned MOV/MP4 files, at 1× speed, with hard cuts and ordered mirror/grayscale effects. Up to 24 segments, each at least 67 ms, totalling 30 s or less. A poster is the first output frame.
+- **It is a preview, not a master.** Output is at most 480 pixels on the long side, at 30000/1001 fps, in MPEG-4 Part 2 with AAC. FFmpeg-based players decode that; most browsers do not, so convert it for the web. HDR clips are not tone-mapped and can look flat. A mono clip plays about 3 dB quieter per channel in the stereo output. Hard cuts have no audio fade, so a click is possible. The sound can run up to one AAC frame (about 21 ms) past the timeline. Clips rotated by anything other than quarter turns are refused. Each file is decoded from its start, so a trim late in a long 4K clip is slow.
+- **Everything else is refused, not dropped.** Gaps, layers, separate audio clips, captions, transitions, GPU/model nodes and retiming can be edited but return `UnsupportedRender` when planned.
 - **No production story yet.** There is no cross-machine codec bit-exactness, GPU worker, multi-tenant media ACLs, distributed job queue, remote object store, production host configuration, generated release contract or deployment. The local backend trusts the host-owned input and cache directory. The service binding is not a general upload or arbitrary-command service.
-- **No compatibility promise.** `video-v1` and `deckard-v1` are local prototype identities with no migration path. Keep this checkout and its matching Brain revision if you reopen local journals.
+- **No compatibility promise.** `video-v1` and `deckard-v2` are local prototype identities with no migration path. Keep this checkout and its matching Brain revision if you reopen local journals.
 
 ## Repository map
 
@@ -243,7 +277,7 @@ ChiselKit Video's own code and documentation are released under the [MIT License
 
 Deckard/FFmpeg is a separate, unmodified upstream project ([timsoret/deckard-ffmpeg](https://github.com/timsoret/deckard-ffmpeg) at `711a7e0d6e0385b75f21b073873561b4479588c9`) licensed LGPL-2.1-or-later and used only as an external process. Its notices are preserved in [`native/notices/`](native/notices/) and are not covered by the MIT License. No native source, binaries or fixture are embedded in the Worker. Keep all Deckard LGPL-2.1+ notices in `native/notices/`.
 
-The Flower fixture is CC0 1.0 ([`native/notices/flower-LICENSE`](native/notices/flower-LICENSE)), from the MDN Interactive Examples contributors, and is downloaded by [`native/fixture.sh`](native/fixture.sh), not stored here.
+The Flower fixture is CC0 1.0 ([`native/notices/flower-LICENSE`](native/notices/flower-LICENSE)), from the MDN Interactive Examples contributors, and is downloaded by [`native/fixture.sh`](native/fixture.sh), not stored here. The iPhone clip used by the tests is [*IMG_2479 squeaking*](https://archive.org/details/IMG2479Squeaking), marked public domain by its uploader on the Internet Archive and downloaded the same way.
 
 ---
 

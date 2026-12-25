@@ -109,8 +109,8 @@ test("probe validation accepts other resolutions and frame rates", async () => {
     });
     assert.match(video.timeBase, /^1\/[1-9][0-9]*$/);
     assert.deepEqual({ streams: small.streams, durationMs: small.durationMs }, { streams: ["video"], durationMs: 2000 });
-    const plan: Plan = { version: "deckard-v1", mode: "cut",
-      segments: [{ source: small.id, inMs: 0, outMs: 1000, filters: ["hflip"] }] };
+    const plan: Plan = { version: "deckard-v2", mode: "cut", canvas: { width: 480, height: 270 },
+      segments: [{ source: small.id, inMs: 0, outMs: 1000, audio: false, filters: ["hflip"] }] };
     const ref = { sha256: small.id, size: small.size, mediaType: small.mediaType };
     const result = await render(plan, undefined, [ref], { input, cache });
     const frame = 480 * 270 * 1.5;

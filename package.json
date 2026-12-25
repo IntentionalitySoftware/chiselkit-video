@@ -20,7 +20,6 @@
     "prove": "node scripts/node-proof.ts",
     "prove:workerd": "node scripts/workerd-proof.ts",
     "playback": "node scripts/playback.ts",
-    "compare:original": "node scripts/compare-original.ts",
     "prove:standalone": "npm run build && node scripts/standalone-proof.ts"
   },
   "dependencies": {
